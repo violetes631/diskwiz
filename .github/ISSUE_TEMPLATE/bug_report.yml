@@ -24,4 +24,4 @@ body:
       required: true
   - type: markdown
     attributes:
-      value: If DiskWiz removed something it should not have, please report it privately — see SECURITY.md.
+      value: If DiskWiz removed something it should not have, please report it privately (see SECURITY.md).

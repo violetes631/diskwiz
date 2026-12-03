@@ -1,9 +1,4 @@
-//! Everything that differs between operating systems lives behind this module.
-//!
-//! * `unix`    — sizes via `st_blocks`, `statvfs`, hard-link ids, `xdg-open` / `open`
-//! * `linux`   — mountinfo, lsblk, udisks, polkit (`pkexec`)
-//! * `macos`   — volumes, `osascript` elevation
-//! * `windows` — drive letters, `GetDiskFreeSpaceExW`, UAC elevation via PowerShell
+//! OS-specific platform abstractions (`unix`, `linux`, `macos`, `windows`).
 
 use std::collections::HashSet;
 use std::fs::Metadata;
@@ -24,7 +19,7 @@ use linux as sys;
 use macos as sys;
 #[cfg(windows)]
 use windows as sys;
-// Fallback for other unixes (BSD, …): generic unix pieces only.
+// Fallback for other Unix systems (BSD, etc.).
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 use unix as sys;
 
@@ -51,11 +46,19 @@ pub enum Elevated {
     Failed(String),
 }
 
-// ---- file system facts ------------------------------------------------------------------
-
-/// Bytes a file really occupies on disk (blocks × 512 on unix, logical length on Windows).
+/// Bytes occupied on disk (`st_blocks * 512` on Unix, logical size on Windows).
 pub fn alloc_size(md: &Metadata) -> u64 {
     sys::alloc_size(md)
+}
+
+/// Allocated size on disk for a specific path (handles NTFS compressed/sparse files on Windows).
+pub fn file_alloc_size(path: &Path, md: &Metadata) -> u64 {
+    sys::file_alloc_size(path, md)
+}
+
+/// Default root path of the system drive (`/` on Unix, `%SystemDrive%\` on Windows).
+pub fn system_root() -> String {
+    sys::system_root()
 }
 
 /// Identity of a multiply-linked file, so hard links are only counted once.
@@ -68,12 +71,17 @@ pub fn disk_usage(path: &str) -> (u64, u64, u64) {
     sys::disk_usage(path)
 }
 
+/// Sum of available bytes across the unique filesystems holding `paths`.
+/// Deduplicates mounts that share the same backing storage (e.g. btrfs subvolumes on one disk)
+/// while still counting separate partitions such as a dedicated `/home`.
+pub fn total_available(paths: &[&Path]) -> u64 {
+    sys::total_available(paths)
+}
+
 /// Mount points below `root` that belong to a *different* filesystem and must not be entered.
 pub fn skip_set(root: &str) -> HashSet<PathBuf> {
     sys::skip_set(root)
 }
-
-// ---- disks ------------------------------------------------------------------------------
 
 pub fn list_disks() -> Vec<DiskEntry> {
     sys::list_disks()
@@ -87,8 +95,6 @@ pub fn mount_ro(dev: &str) -> Result<String, String> {
 pub fn unmount(dev: &str) {
     sys::unmount(dev)
 }
-
-// ---- desktop integration ------------------------------------------------------------------
 
 /// Open a file or folder in the system file manager.
 pub fn open_path(p: &Path) {

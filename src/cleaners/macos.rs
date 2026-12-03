@@ -1,36 +1,77 @@
-//! macOS cleanup items (best effort — not regularly tested).
+//! macOS cleanup items (best-effort).
 
 use std::path::PathBuf;
 
+use super::common::{dedup_existing, electron_caches, existing_caches, telegram_caches};
 use super::{CleanItem, remove_all};
 use crate::i18n::tr;
-use crate::util::{cache_dir, home, list_dir, paths_size, run, which};
+use crate::util::{cache_dir, data_dir, home, list_dir, paths_size, run, which};
 
 fn trash_paths() -> Vec<PathBuf> {
     list_dir(&home().join(".Trash"))
 }
 
-fn app_caches() -> Vec<PathBuf> {
+fn browser_caches() -> Vec<PathBuf> {
     let c = cache_dir();
-    ["Firefox", "Google/Chrome", "com.spotify.client", "pip", "Homebrew"]
-        .iter()
-        .map(|n| c.join(n))
-        .chain([home().join("Library/Developer/Xcode/DerivedData")])
-        .filter(|p| p.exists())
-        .collect()
+    dedup_existing(
+        ["Firefox", "Google/Chrome", "Microsoft Edge", "BraveSoftware", "Vivaldi", "com.operasoftware.Opera", "Yandex", "Zen"]
+            .iter()
+            .map(|n| c.join(n))
+            .collect(),
+    )
+}
+
+fn app_and_messenger_caches() -> Vec<PathBuf> {
+    let mut v = existing_caches(&["com.spotify.client", "us.zoom.xos"]);
+    let support = data_dir();
+    for app in ["discord", "discordcanary", "discordptb", "vesktop", "Slack", "Element", "obsidian"] {
+        v.extend(electron_caches(&support.join(app), &["Crashpad/reports"]));
+    }
+    for editor in ["Code", "VSCodium"] {
+        v.extend(electron_caches(&support.join(editor), &["CachedData", "CachedExtensionVSIXs", "Crashpad/reports"]));
+    }
+    v.extend(telegram_caches(&support.join("Telegram Desktop")));
+    dedup_existing(v)
+}
+
+fn dev_caches() -> Vec<PathBuf> {
+    let c = cache_dir();
+    let h = home();
+    dedup_existing(vec![
+        c.join("pip"),
+        c.join("uv"),
+        c.join("Yarn"),
+        c.join("go-build"),
+        c.join("JetBrains"),
+        h.join(".npm/_cacache"),
+        h.join(".cargo/registry/cache"),
+        h.join("Library/Developer/Xcode/DerivedData"),
+    ])
 }
 
 pub fn items() -> Vec<CleanItem> {
     let mut v = vec![
         CleanItem {
+            id: "browsers",
+            title: "Browser caches",
+            hint: "Chrome, Firefox, Edge, Brave, Opera, Vivaldi, Yandex, Zen",
+            icon: "web-browser-symbolic",
+            root: false,
+            size: || Some(paths_size(&browser_caches())),
+            run: || {
+                remove_all(&browser_caches());
+                tr("browser caches removed").into()
+            },
+        },
+        CleanItem {
             id: "cache",
-            title: "Application caches",
-            hint: "Browsers, Spotify, Xcode DerivedData… — recreated automatically",
+            title: "Apps & messengers",
+            hint: "Discord, Telegram, Spotify, Slack, VS Code",
             icon: "folder-download-symbolic",
             root: false,
-            size: || Some(paths_size(&app_caches())),
+            size: || Some(paths_size(&app_and_messenger_caches())),
             run: || {
-                remove_all(&app_caches());
+                remove_all(&app_and_messenger_caches());
                 tr("application caches removed").into()
             },
         },
@@ -47,6 +88,20 @@ pub fn items() -> Vec<CleanItem> {
             },
         },
     ];
+    if !dev_caches().is_empty() {
+        v.push(CleanItem {
+            id: "dev",
+            title: "Developer caches",
+            hint: "pip, npm, cargo, Xcode DerivedData, JetBrains",
+            icon: "utilities-terminal-symbolic",
+            root: false,
+            size: || Some(paths_size(&dev_caches())),
+            run: || {
+                remove_all(&dev_caches());
+                tr("developer caches removed").into()
+            },
+        });
+    }
     if which("brew") {
         v.push(CleanItem {
             id: "brew",

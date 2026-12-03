@@ -14,11 +14,19 @@ pub fn alloc_size(md: &Metadata) -> u64 {
     md.blocks() * 512
 }
 
+pub fn file_alloc_size(_path: &Path, md: &Metadata) -> u64 {
+    alloc_size(md)
+}
+
+pub fn system_root() -> String {
+    "/".to_string()
+}
+
 pub fn hardlink_id(md: &Metadata) -> Option<(u64, u64)> {
     (md.nlink() > 1).then(|| (md.dev(), md.ino()))
 }
 
-/// Same numbers `df` shows: size = blocks, used = blocks − free, avail = what a normal user may use.
+/// Same numbers `df` reports: total = blocks, used = blocks - free, avail = non-root available.
 pub fn disk_usage(path: &str) -> (u64, u64, u64) {
     let Ok(c) = CString::new(Path::new(path).as_os_str().as_bytes()) else { return (0, 0, 0) };
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -31,6 +39,20 @@ pub fn disk_usage(path: &str) -> (u64, u64, u64) {
     let used = (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * frsize;
     let avail = st.f_bavail as u64 * frsize;
     (total, used, avail)
+}
+
+#[allow(dead_code)]
+pub fn total_available(paths: &[&Path]) -> u64 {
+    let mut seen_dev = HashSet::new();
+    let mut total = 0u64;
+    for p in paths {
+        if let Ok(md) = std::fs::metadata(p)
+            && seen_dev.insert(md.dev())
+        {
+            total += disk_usage(&p.to_string_lossy()).2;
+        }
+    }
+    total
 }
 
 /// Generic unix fallback: nothing is skipped.

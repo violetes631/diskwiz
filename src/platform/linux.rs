@@ -9,7 +9,7 @@ use super::{DiskEntry, Elevated};
 use crate::i18n::tr;
 use crate::util::{human, run};
 
-pub use super::unix::{alloc_size, disk_usage, hardlink_id, open_path, os_locale};
+pub use super::unix::{alloc_size, disk_usage, file_alloc_size, hardlink_id, open_path, os_locale, system_root};
 
 const REAL_FS: [&str; 14] =
     ["btrfs", "ext2", "ext3", "ext4", "xfs", "f2fs", "ntfs", "ntfs3", "fuseblk", "vfat", "exfat", "zfs", "jfs", "reiserfs"];
@@ -31,23 +31,35 @@ fn unescape_mount(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `[(mount point, fstype, source)]` parsed from mountinfo text.
-fn parse_mountinfo(text: &str) -> Vec<(String, String, String)> {
+struct MountInfo {
+    fs_root: String,
+    mount_point: String,
+    fstype: String,
+    source: String,
+}
+
+/// Parse `/proc/self/mountinfo` into [`MountInfo`] entries.
+fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
     text.lines()
         .filter_map(|line| {
             let (l, r) = line.split_once(" - ")?;
             let lf: Vec<&str> = l.split_whitespace().collect();
             let rf: Vec<&str> = r.split_whitespace().collect();
-            (lf.len() > 4 && rf.len() >= 2).then(|| (unescape_mount(lf[4]), rf[0].to_string(), rf[1].to_string()))
+            (lf.len() > 4 && rf.len() >= 2).then(|| MountInfo {
+                fs_root: unescape_mount(lf[3]),
+                mount_point: unescape_mount(lf[4]),
+                fstype: rf[0].to_string(),
+                source: rf[1].to_string(),
+            })
         })
         .collect()
 }
 
-fn read_mounts() -> Vec<(String, String, String)> {
+fn read_mounts() -> Vec<MountInfo> {
     parse_mountinfo(&fs::read_to_string("/proc/self/mountinfo").unwrap_or_default())
 }
 
-/// Parse one line of `lsblk -P`: `KEY="value" KEY2="value2" …`.
+/// Parse one line of `lsblk -P`: `KEY="value" KEY2="value2" ...`.
 fn parse_pairs(line: &str) -> HashMap<String, String> {
     let mut m = HashMap::new();
     let mut rest = line;
@@ -67,11 +79,11 @@ pub fn list_disks() -> Vec<DiskEntry> {
     let find = |path: &str| devs.iter().find(|d| d.get("PATH").map(|s| s.as_str()) == Some(path));
 
     let mut by_src: Vec<(String, Vec<String>)> = Vec::new();
-    for (mp, fs, src) in &read_mounts() {
-        if REAL_FS.contains(&fs.as_str()) && src.starts_with("/dev/") {
-            match by_src.iter_mut().find(|(s, _)| s == src) {
-                Some((_, v)) => v.push(mp.clone()),
-                None => by_src.push((src.clone(), vec![mp.clone()])),
+    for m in &read_mounts() {
+        if REAL_FS.contains(&m.fstype.as_str()) && m.source.starts_with("/dev/") {
+            match by_src.iter_mut().find(|(s, _)| s == &m.source) {
+                Some((_, v)) => v.push(m.mount_point.clone()),
+                None => by_src.push((m.source.clone(), vec![m.mount_point.clone()])),
             }
         }
     }
@@ -132,20 +144,63 @@ pub fn unmount(dev: &str) {
     run("udisksctl", &["unmount", "-b", dev]);
 }
 
-/// Pure part of [`skip_set`]: mount points inside `root` that live on another source.
-fn skip_from(mounts: &[(String, String, String)], root: &str) -> HashSet<PathBuf> {
-    let src = mounts
-        .iter()
-        .filter(|(mp, _, _)| root == mp || root.starts_with(&format!("{}/", mp.trim_end_matches('/'))))
-        .max_by_key(|(mp, _, _)| mp.len())
-        .map(|(_, _, s)| s.clone());
-    let Some(src) = src else { return HashSet::new() };
+fn is_same_or_under(path: &str, base: &str) -> bool {
+    path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/')))
+}
+
+fn join_unix(base: &str, rel: &str) -> String {
+    if rel.is_empty() { base.to_string() } else { format!("{}/{}", base.trim_end_matches('/'), rel.trim_start_matches('/')) }
+}
+
+/// Find the deepest mount entry that contains `path`.
+fn mount_for<'a>(mounts: &'a [MountInfo], path: &str) -> Option<&'a MountInfo> {
+    mounts.iter().filter(|m| is_same_or_under(path, &m.mount_point)).max_by_key(|m| m.mount_point.len())
+}
+
+/// Return mount points inside `root` that belong to another device or are bind mounts
+/// duplicating the scanned tree (while keeping disjoint btrfs subvolumes).
+fn skip_from(mounts: &[MountInfo], root: &str) -> HashSet<PathBuf> {
+    let Some(root_m) = mount_for(mounts, root) else { return HashSet::new() };
+    let rel = root.strip_prefix(root_m.mount_point.trim_end_matches('/')).unwrap_or("");
+    let eff_fs_root = join_unix(&root_m.fs_root, rel);
     let prefix = format!("{}/", root.trim_end_matches('/'));
-    mounts.iter().filter(|(mp, _, s)| mp != root && mp.starts_with(&prefix) && *s != src).map(|(mp, _, _)| PathBuf::from(mp)).collect()
+    mounts
+        .iter()
+        .filter(|m| m.mount_point != root && m.mount_point.starts_with(&prefix))
+        .filter(|m| {
+            if m.source != root_m.source {
+                return true;
+            }
+            // Same backing device: only btrfs has distinct subvolumes on one block device;
+            // on other filesystems, or when subtrees overlap, it is a bind mount.
+            m.fstype != "btrfs" || is_same_or_under(&m.fs_root, &eff_fs_root) || is_same_or_under(&eff_fs_root, &m.fs_root)
+        })
+        .map(|m| PathBuf::from(&m.mount_point))
+        .collect()
 }
 
 pub fn skip_set(root: &str) -> HashSet<PathBuf> {
     skip_from(&read_mounts(), root)
+}
+
+pub fn total_available(paths: &[&Path]) -> u64 {
+    let mounts = read_mounts();
+    if mounts.is_empty() {
+        return super::unix::total_available(paths);
+    }
+    let mut seen_src = HashSet::new();
+    let mut total = 0u64;
+    for p in paths {
+        let Ok(canon) = fs::canonicalize(p) else { continue };
+        let s = canon.to_string_lossy();
+        if let Some(m) = mount_for(&mounts, &s) {
+            let key = (m.fstype.clone(), m.source.clone());
+            if seen_src.insert(key) {
+                total += disk_usage(&m.mount_point).2;
+            }
+        }
+    }
+    total
 }
 
 pub fn run_elevated(exe: &Path, args: &[String]) -> Elevated {
@@ -181,12 +236,33 @@ mod tests {
 31 26 259:2 / /mnt/my\\040usb rw - ext4 /dev/sdb1 rw";
         let m = parse_mountinfo(text);
         assert_eq!(m.len(), 4);
-        assert_eq!(m[3].0, "/mnt/my usb");
+        assert_eq!(m[3].mount_point, "/mnt/my usb");
         let skip = skip_from(&m, "/");
-        // btrfs subvolume /home is the same source → scanned; other devices are skipped.
+        // btrfs subvolume /home shares the same source and should be scanned; other devices are skipped.
         assert!(!skip.contains(Path::new("/home")));
         assert!(skip.contains(Path::new("/boot/efi")));
         assert!(skip.contains(Path::new("/mnt/my usb")));
+    }
+
+    #[test]
+    fn skips_bind_mounts_without_skipping_btrfs_subvolumes() {
+        let btrfs = "\
+26 1 0:24 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p3 rw
+27 26 0:24 /home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p3 rw
+28 26 0:24 /root/var/lib/data /mnt/dup rw,relatime - btrfs /dev/nvme0n1p3 rw
+29 26 0:24 /root /mnt/loop rw,relatime - btrfs /dev/nvme0n1p3 rw";
+        let skip = skip_from(&parse_mountinfo(btrfs), "/");
+        assert!(!skip.contains(Path::new("/home")));
+        assert!(skip.contains(Path::new("/mnt/dup")));
+        assert!(skip.contains(Path::new("/mnt/loop")));
+
+        let ext4 = "\
+26 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+27 26 8:1 /var/data /mnt/bind rw,relatime - ext4 /dev/sda1 rw
+28 26 8:1 /etc /var/chroot/etc rw,relatime - ext4 /dev/sda1 rw";
+        let m = parse_mountinfo(ext4);
+        assert!(skip_from(&m, "/").contains(Path::new("/mnt/bind")));
+        assert!(skip_from(&m, "/var").contains(Path::new("/var/chroot/etc")));
     }
 
     #[test]
@@ -195,5 +271,14 @@ mod tests {
         assert_eq!(m["PATH"], "/dev/sda1");
         assert_eq!(m["LABEL"], "");
         assert_eq!(m["UUID"], "abc");
+    }
+
+    #[test]
+    fn total_available_deduplicates_same_filesystem() {
+        let single = disk_usage("/").2;
+        let combined = total_available(&[Path::new("/"), Path::new("/")]);
+        // Allow small live fluctuations between two statvfs calls, but never double-count.
+        assert!(combined <= single + 64 * 1024 * 1024);
+        assert!(combined + 64 * 1024 * 1024 >= single);
     }
 }

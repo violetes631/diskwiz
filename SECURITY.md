@@ -1,20 +1,19 @@
-# Security policy
+# Security Policy
 
-DiskWiz deletes files and can ask for administrator rights, so safety bugs matter.
+DiskWiz deletes files and can request elevated privileges, so safety bugs are taken seriously.
 
 ## Reporting a vulnerability
 
-Please report problems privately through GitHub:
-**Security → Report a vulnerability** on <https://github.com/violetes631/diskwiz/security/advisories/new>.
-Do not open a public issue for something that could cause data loss or privilege escalation.
+Report issues privately on GitHub via **Security > Report a vulnerability**:
+<https://github.com/violetes631/diskwiz/security/advisories/new>
 
-Useful details: your OS and version, the DiskWiz version (`diskwiz --version`), and the exact
-steps or command that triggers it. I will answer as soon as I can.
+Please do not open public issues for bugs that can cause data loss or privilege escalation.
+Include your OS/version, `diskwiz --version` output, and reproduction steps.
 
-## What counts
+## Scope
 
-- A cleanup item removing something outside the folders it documents.
-- The administrator helper (`--root`) doing more than running the known administrator items.
-- A path-safety bypass (`is_dangerous_target`, `caches.txt` handling).
+- Any cleaner deleting files outside its documented targets.
+- The elevated helper (`--root`) doing anything beyond running known administrator cleanup items.
+- Bypasses of path-safety checks (`is_dangerous_target`, `caches.txt` parsing).
 
 Only the latest release is supported.

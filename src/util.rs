@@ -1,6 +1,7 @@
-//! Small helpers shared by the whole crate.
+//! Shared utility helpers.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -115,10 +116,16 @@ pub struct Output {
     pub stderr: String,
 }
 
-/// Run a command and capture its output. The locale is forced to `C` so that anything we
-/// parse (apt, journalctl, snap, …) has a stable format.
+/// Run a command and capture its output with `LC_ALL=C` so parsed output has a stable format.
 pub fn run(cmd: &str, args: &[&str]) -> Output {
-    match Command::new(cmd).args(args).env("LC_ALL", "C").env("LANG", "C").output() {
+    let mut command = Command::new(cmd);
+    command.args(args).env("LC_ALL", "C").env("LANG", "C");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    match command.output() {
         Ok(o) => Output {
             ok: o.status.success(),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -136,41 +143,111 @@ pub fn which(cmd: &str) -> bool {
     }
     let names: Vec<String> =
         if cfg!(windows) { vec![format!("{cmd}.exe"), format!("{cmd}.cmd"), cmd.to_string()] } else { vec![cmd.to_string()] };
-    dirs.iter().any(|d| names.iter().any(|n| d.join(n).is_file()))
+    dirs.iter().any(|d| names.iter().any(|n| is_executable(&d.join(n))))
 }
 
-/// Allocated size of a path (recursively), like `du`. Symlinks are not followed.
+fn is_executable(p: &Path) -> bool {
+    let Ok(md) = fs::metadata(p) else { return false };
+    if !md.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        md.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Allocated size of a path (recursively, iteratively), like `du`. Symlinks are not followed.
 pub fn path_size(p: &Path) -> u64 {
     let Ok(md) = fs::symlink_metadata(p) else { return 0 };
-    let mut total = platform::alloc_size(&md);
-    if md.is_dir()
-        && let Ok(rd) = fs::read_dir(p)
-    {
+    let mut total = platform::file_alloc_size(p, &md);
+    if !md.is_dir() {
+        return total;
+    }
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
-            total += match e.metadata() {
-                Ok(m) if m.is_dir() => path_size(&e.path()),
-                Ok(m) => platform::alloc_size(&m),
-                Err(_) => 0,
-            };
+            match e.metadata() {
+                Ok(m) if m.is_dir() => {
+                    total += platform::alloc_size(&m);
+                    stack.push(e.path());
+                }
+                Ok(m) => total += platform::file_alloc_size(&e.path(), &m),
+                Err(_) => {}
+            }
         }
     }
     total
+}
+
+/// Allocated size of the entries inside `dir`.
+/// Returns `None` when `dir` exists but cannot be read due to permissions (so the caller does not
+/// mistake an unreadable administrator folder for an empty one), and `Some(0)` if it is missing.
+pub fn dir_contents_size(dir: &Path) -> Option<u64> {
+    match fs::read_dir(dir) {
+        Ok(rd) => {
+            let mut total = 0u64;
+            for e in rd.flatten() {
+                total += path_size(&e.path());
+            }
+            Some(total)
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => None,
+        Err(_) => Some(0),
+    }
+}
+
+/// Sum of [`dir_contents_size`] across several directories; returns `None` only when nothing could
+/// be measured because at least one directory was unreadable.
+pub fn dirs_contents_size(dirs: &[&Path]) -> Option<u64> {
+    let mut total = 0u64;
+    let mut any_denied = false;
+    for d in dirs {
+        match dir_contents_size(d) {
+            Some(n) => total += n,
+            None => any_denied = true,
+        }
+    }
+    if total == 0 && any_denied { None } else { Some(total) }
 }
 
 pub fn paths_size(v: &[PathBuf]) -> u64 {
     v.iter().map(|p| path_size(p)).sum()
 }
 
-/// Remove a file or a whole directory tree; errors (busy files, permissions) are ignored.
+/// Remove a file or a whole directory tree on a best-effort basis: if one entry fails
+/// (busy file, permissions), sibling entries are still removed. Symlinks are never followed.
 pub fn remove_path(p: &Path) {
-    match fs::symlink_metadata(p) {
-        Ok(md) if md.is_dir() => {
-            let _ = fs::remove_dir_all(p);
+    let Ok(md) = fs::symlink_metadata(p) else { return };
+    if !md.is_dir() {
+        let _ = fs::remove_file(p);
+        return;
+    }
+    let mut stack = vec![(p.to_path_buf(), false)];
+    while let Some((cur, expanded)) = stack.pop() {
+        if expanded {
+            let _ = fs::remove_dir(&cur);
+            continue;
         }
-        Ok(_) => {
-            let _ = fs::remove_file(p);
+        stack.push((cur.clone(), true));
+        if let Ok(rd) = fs::read_dir(&cur) {
+            for e in rd.flatten() {
+                let child = e.path();
+                match fs::symlink_metadata(&child) {
+                    Ok(m) if m.is_dir() => stack.push((child, false)),
+                    Ok(_) => {
+                        let _ = fs::remove_file(&child);
+                    }
+                    Err(_) => {}
+                }
+            }
         }
-        Err(_) => {}
     }
 }
 
@@ -266,5 +343,73 @@ mod tests {
         assert!(path_size(d.path()) >= 100_000);
         remove_path(&d.path().join("a"));
         assert!(!d.path().join("a").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_path_is_best_effort_and_ignores_symlink_targets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("keep.txt");
+        fs::write(&outside_file, b"important").unwrap();
+
+        let target = d.path().join("cache");
+        let locked = target.join("locked");
+        let sibling = target.join("removable");
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(locked.join("stuck"), b"1").unwrap();
+        fs::write(sibling.join("ok"), b"2").unwrap();
+        std::os::unix::fs::symlink(outside.path(), target.join("link")).unwrap();
+
+        // Only test locked-dir behavior when not running as root.
+        let non_root = unsafe { libc::geteuid() } != 0;
+        if non_root {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        remove_path(&target);
+        if non_root {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Sibling and symlink must be removed even if `locked` failed; symlink target untouched.
+        assert!(!sibling.exists());
+        assert!(!target.join("link").exists());
+        assert!(outside_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_contents_size_distinguishes_denied_from_empty() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(dir_contents_size(&d.path().join("missing")), Some(0));
+        assert_eq!(dir_contents_size(d.path()), Some(0));
+
+        if unsafe { libc::geteuid() } != 0 {
+            let secret = d.path().join("secret");
+            fs::create_dir(&secret).unwrap();
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+            let res = dir_contents_size(&secret);
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(res, None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_check_requires_execute_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("tool");
+        fs::write(&f, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable(&f));
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&f));
     }
 }

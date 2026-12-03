@@ -5,41 +5,134 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::common::existing_caches;
+use super::common::{dedup_existing, electron_caches, existing_caches, telegram_caches};
 use super::{CleanItem, remove_all};
 use crate::i18n::tr;
 use crate::tr_f;
-use crate::util::{data_dir, list_dir, path_size, paths_size, run, which};
+use crate::util::{
+    cache_dir, config_dir, data_dir, dir_contents_size, dirs_contents_size, home, list_dir, path_size, paths_size, run, which,
+};
 
 const JOURNAL_KEEP_MB: u64 = 200;
 const ARCH: &str = std::env::consts::ARCH;
 
-/// Cache folders (inside `$XDG_CACHE_HOME`) that applications recreate on their own.
-/// Add your own in `~/.config/diskwiz/caches.txt`.
-const KNOWN_CACHES: &[&str] = &[
-    "thumbnails",
+/// Browser cache directories inside `$XDG_CACHE_HOME`.
+const BROWSER_CACHES: &[&str] = &[
     "mozilla",
     "chromium",
     "google-chrome",
     "BraveSoftware",
     "microsoft-edge",
-    "spotify",
-    "pip",
-    "mesa_shader_cache",
-    "nvidia",
+    "vivaldi",
+    "opera",
+    "opera-gx",
+    "zen",
+    "librewolf",
+    "waterfox",
+    "thorium",
+    "yandex-browser",
+    "falkon",
+    "epiphany",
 ];
+
+/// General user cache directories inside `$XDG_CACHE_HOME`.
+const APP_CACHES: &[&str] = &["thumbnails", "spotify", "zoom", "obs-studio", "vlc", "gimp", "blender"];
+
+fn browser_caches() -> Vec<PathBuf> {
+    let cache = cache_dir();
+    dedup_existing(BROWSER_CACHES.iter().map(|n| cache.join(n)).collect())
+}
+
+fn app_and_messenger_caches() -> Vec<PathBuf> {
+    let mut v = existing_caches(APP_CACHES);
+    let cfg = config_dir();
+    let data = data_dir();
+    let h = home();
+
+    // Discord variants and other Electron apps (only cache subdirs, never config/tokens).
+    for app in ["discord", "discordcanary", "discordptb", "vesktop", "Vencord", "armcord", "dorion", "Slack", "Element", "obsidian"] {
+        v.extend(electron_caches(&cfg.join(app), &["Crashpad/reports"]));
+    }
+    for editor in ["Code", "Code - OSS", "VSCodium"] {
+        v.extend(electron_caches(&cfg.join(editor), &["CachedData", "CachedExtensionVSIXs", "Crashpad/reports"]));
+    }
+
+    // Telegram Desktop media and file caches.
+    v.extend(telegram_caches(&data.join("TelegramDesktop")));
+
+    // Sandboxed Flatpak application caches (`~/.var/app/<id>/cache/*`).
+    for app in list_dir(&h.join(".var/app")) {
+        let c = app.join("cache");
+        if c.is_dir() {
+            v.extend(list_dir(&c));
+        }
+    }
+
+    dedup_existing(v)
+}
+
+fn gaming_caches() -> Vec<PathBuf> {
+    let cache = cache_dir();
+    let cfg = config_dir();
+    let data = data_dir();
+    let h = home();
+    let mut v = Vec::new();
+
+    for name in ["mesa_shader_cache", "mesa_shader_cache_db", "radv_builtin_shaders", "nvidia", "lutris", "winetricks"] {
+        v.push(cache.join(name));
+    }
+    v.push(h.join(".nv/GLCache"));
+    v.push(h.join(".nv/ComputeCache"));
+
+    for steam_root in [data.join("Steam"), h.join(".steam/steam")] {
+        for sub in ["appcache/httpcache", "logs", "dumps"] {
+            v.push(steam_root.join(sub));
+        }
+    }
+    v.extend(electron_caches(&cfg.join("heroic"), &["Crashpad/reports"]));
+
+    dedup_existing(v)
+}
+
+fn dev_caches() -> Vec<PathBuf> {
+    let cache = cache_dir();
+    let data = data_dir();
+    let h = home();
+    let mut v = Vec::new();
+
+    for name in ["pip", "uv", "yarn", "pnpm", "go-build", "ccache", "composer", "JetBrains"] {
+        v.push(cache.join(name));
+    }
+    v.push(h.join(".npm/_cacache"));
+    v.push(h.join(".cargo/registry/cache"));
+    v.push(data.join("NuGet/v3-cache"));
+
+    dedup_existing(v)
+}
 
 pub fn items() -> Vec<CleanItem> {
     let mut v = vec![
         CleanItem {
+            id: "browsers",
+            title: "Browser caches",
+            hint: "Chrome, Firefox, Edge, Brave, Opera, Vivaldi, Yandex, Zen",
+            icon: "web-browser-symbolic",
+            root: false,
+            size: || Some(paths_size(&browser_caches())),
+            run: || {
+                remove_all(&browser_caches());
+                tr("browser caches removed").into()
+            },
+        },
+        CleanItem {
             id: "cache",
-            title: "Application caches",
-            hint: "Browsers, thumbnails, Spotify, pip… — recreated automatically",
+            title: "Apps & messengers",
+            hint: "Discord, Telegram, Spotify, VS Code, thumbnails, Flatpak caches",
             icon: "folder-download-symbolic",
             root: false,
-            size: || Some(paths_size(&existing_caches(KNOWN_CACHES))),
+            size: || Some(paths_size(&app_and_messenger_caches())),
             run: || {
-                remove_all(&existing_caches(KNOWN_CACHES));
+                remove_all(&app_and_messenger_caches());
                 tr("application caches removed").into()
             },
         },
@@ -56,6 +149,34 @@ pub fn items() -> Vec<CleanItem> {
             },
         },
     ];
+    if !gaming_caches().is_empty() {
+        v.push(CleanItem {
+            id: "gaming",
+            title: "Gaming & GPU caches",
+            hint: "Steam, Heroic, Lutris, Mesa & NVIDIA shaders",
+            icon: "input-gaming-symbolic",
+            root: false,
+            size: || Some(paths_size(&gaming_caches())),
+            run: || {
+                remove_all(&gaming_caches());
+                tr("gaming and GPU caches removed").into()
+            },
+        });
+    }
+    if !dev_caches().is_empty() {
+        v.push(CleanItem {
+            id: "dev",
+            title: "Developer caches",
+            hint: "pip, npm, cargo, go-build, yarn, JetBrains",
+            icon: "utilities-terminal-symbolic",
+            root: false,
+            size: || Some(paths_size(&dev_caches())),
+            run: || {
+                remove_all(&dev_caches());
+                tr("developer caches removed").into()
+            },
+        });
+    }
     if which("flatpak") {
         v.push(CleanItem {
             id: "flatpak",
@@ -77,7 +198,7 @@ pub fn items() -> Vec<CleanItem> {
             hint: "/var/lib/systemd/coredump",
             icon: "dialog-warning-symbolic",
             root: true,
-            size: || Some(paths_size(&list_dir(Path::new("/var/lib/systemd/coredump")))),
+            size: || dir_contents_size(Path::new("/var/lib/systemd/coredump")),
             run: || {
                 remove_all(&list_dir(Path::new("/var/lib/systemd/coredump")));
                 tr("crash dumps removed").into()
@@ -91,7 +212,7 @@ pub fn items() -> Vec<CleanItem> {
             hint: "Shrink to 200 MB",
             icon: "text-x-generic-symbolic",
             root: true,
-            size: || Some(journal_reclaimable()),
+            size: journal_reclaimable,
             run: || {
                 let o = run("journalctl", &[&format!("--vacuum-size={JOURNAL_KEEP_MB}M")]);
                 format!("{}{}", o.stderr.trim(), o.stdout.trim()).lines().last().map(str::to_string).unwrap_or_else(|| tr("done").into())
@@ -127,8 +248,6 @@ fn trash_paths() -> Vec<PathBuf> {
     v
 }
 
-// ---------------------------------------------------------------- package managers
-
 fn package_manager_items() -> Vec<CleanItem> {
     if which("dnf") {
         vec![
@@ -138,11 +257,13 @@ fn package_manager_items() -> Vec<CleanItem> {
                 hint: "Downloaded package metadata",
                 icon: "system-software-install-symbolic",
                 root: true,
-                size: || Some(paths_size(&dnf_cache_paths())),
+                size: || {
+                    dirs_contents_size(&[Path::new("/var/cache/libdnf5"), Path::new("/var/cache/dnf"), Path::new("/var/cache/PackageKit")])
+                },
                 run: || {
-                    run("dnf", &["clean", "all"]);
+                    let o = run("dnf", &["clean", "all"]);
                     remove_all(&list_dir(Path::new("/var/cache/PackageKit")));
-                    tr("dnf cache cleaned").into()
+                    if o.ok { tr("dnf cache cleaned").into() } else { tr_f!("dnf error: {}", o.stderr.trim()) }
                 },
             },
             CleanItem {
@@ -151,7 +272,7 @@ fn package_manager_items() -> Vec<CleanItem> {
                 hint: "Keeps the running kernel and one spare",
                 icon: "computer-symbolic",
                 root: true,
-                size: || Some(old_kernels().iter().map(|v| path_size(Path::new(&format!("/usr/lib/modules/{v}.{ARCH}")))).sum()),
+                size: || Some(old_kernels().iter().map(|v| kernel_size(v)).sum()),
                 run: clean_kernels,
             },
         ]
@@ -163,7 +284,7 @@ fn package_manager_items() -> Vec<CleanItem> {
                 hint: "Downloaded .deb files",
                 icon: "system-software-install-symbolic",
                 root: true,
-                size: || Some(path_size(Path::new("/var/cache/apt/archives"))),
+                size: || dir_contents_size(Path::new("/var/cache/apt/archives")),
                 run: || {
                     let o = run("apt-get", &["clean"]);
                     if o.ok { tr("apt cache cleaned").into() } else { o.stderr.trim().to_string() }
@@ -190,7 +311,7 @@ fn package_manager_items() -> Vec<CleanItem> {
                 hint: "Old downloaded packages",
                 icon: "system-software-install-symbolic",
                 root: true,
-                size: || Some(path_size(Path::new("/var/cache/pacman/pkg"))),
+                size: || dir_contents_size(Path::new("/var/cache/pacman/pkg")),
                 run: || {
                     let o = if which("paccache") { run("paccache", &["-rk1"]) } else { run("pacman", &["-Sc", "--noconfirm"]) };
                     if o.ok { tr("pacman cache cleaned").into() } else { o.stderr.trim().to_string() }
@@ -223,7 +344,7 @@ fn package_manager_items() -> Vec<CleanItem> {
             hint: "Downloaded packages and metadata",
             icon: "system-software-install-symbolic",
             root: true,
-            size: || Some(path_size(Path::new("/var/cache/zypp"))),
+            size: || dir_contents_size(Path::new("/var/cache/zypp")),
             run: || {
                 let o = run("zypper", &["--non-interactive", "clean", "--all"]);
                 if o.ok { tr("zypper cache cleaned").into() } else { o.stderr.trim().to_string() }
@@ -234,14 +355,7 @@ fn package_manager_items() -> Vec<CleanItem> {
     }
 }
 
-fn dnf_cache_paths() -> Vec<PathBuf> {
-    let mut v = list_dir(Path::new("/var/cache/libdnf5"));
-    v.extend(list_dir(Path::new("/var/cache/dnf")));
-    v.extend(list_dir(Path::new("/var/cache/PackageKit")));
-    v
-}
-
-/// "After this operation, 1,234 MB disk space will be freed." → bytes.
+/// Parse "After this operation, 1,234 MB disk space will be freed." into bytes.
 fn parse_apt_freed(text: &str) -> u64 {
     let Some(line) = text.lines().find(|l| l.contains("disk space will be freed")) else { return 0 };
     let mut words = line.split_whitespace().skip_while(|w| *w != "operation,").skip(1);
@@ -260,8 +374,6 @@ fn parse_apt_freed(text: &str) -> u64 {
 fn apt_autoremove_size() -> u64 {
     parse_apt_freed(&run("apt-get", &["-s", "autoremove"]).stdout)
 }
-
-// ---------------------------------------------------------------- kernels (dnf)
 
 fn version_key(v: &str) -> Vec<u64> {
     let mut out = Vec::new();
@@ -302,6 +414,21 @@ fn old_kernels() -> Vec<String> {
     pick_old_kernels(vers, running)
 }
 
+fn kernel_size(v: &str) -> u64 {
+    let kver = format!("{v}.{ARCH}");
+    [
+        format!("/usr/lib/modules/{kver}"),
+        format!("/boot/vmlinuz-{kver}"),
+        format!("/boot/initramfs-{kver}.img"),
+        format!("/boot/initramfs-{kver}kdump.img"),
+        format!("/boot/System.map-{kver}"),
+        format!("/boot/config-{kver}"),
+    ]
+    .iter()
+    .map(|p| path_size(Path::new(p)))
+    .sum()
+}
+
 fn clean_kernels() -> String {
     let vers = old_kernels();
     if vers.is_empty() {
@@ -313,8 +440,6 @@ fn clean_kernels() -> String {
     let o = run("dnf", &args);
     if o.ok { tr_f!("kernels removed: {}", vers.join(", ")) } else { tr_f!("dnf error: {}", o.stderr.trim()) }
 }
-
-// ---------------------------------------------------------------- snap
 
 /// `(name, revision)` of disabled snap revisions.
 fn old_snaps() -> Vec<(String, String)> {
@@ -341,27 +466,35 @@ fn clean_snaps() -> String {
     if done.is_empty() { tr("no old snaps").into() } else { tr_f!("removed: {}", done.join(", ")) }
 }
 
-// ---------------------------------------------------------------- journal
-
-/// Parse `journalctl --disk-usage` ("… take up 1.2G in the file system.") and subtract what we keep.
-fn parse_journal_reclaimable(text: &str) -> u64 {
-    let Some(pos) = text.find("take up ") else { return 0 };
-    let tok = text[pos + 8..].split_whitespace().next().unwrap_or("");
-    let (num, unit) = tok.split_at(tok.len().saturating_sub(1));
+/// Parse `journalctl --disk-usage` ("... take up 1.2G in the file system.") and subtract kept space.
+fn parse_journal_reclaimable(text: &str) -> Option<u64> {
+    let pos = text.find("take up ")?;
+    let tok = text[pos + 8..].split_whitespace().next()?;
+    let mut chars = tok.chars();
+    let unit = chars.next_back()?;
     let mult: f64 = match unit {
-        "B" => 1.0,
-        "K" => 1024.0,
-        "M" => 1024.0 * 1024.0,
-        "G" => 1024.0 * 1024.0 * 1024.0,
-        "T" => 1024f64.powi(4),
-        _ => return 0,
+        'B' => 1.0,
+        'K' => 1024.0,
+        'M' => 1024.0 * 1024.0,
+        'G' => 1024.0 * 1024.0 * 1024.0,
+        'T' => 1024f64.powi(4),
+        _ => return None,
     };
-    let total = (num.parse::<f64>().unwrap_or(0.0) * mult) as u64;
-    total.saturating_sub(JOURNAL_KEEP_MB * 1024 * 1024)
+    let num: f64 = chars.as_str().parse().ok()?;
+    let total = (num * mult) as u64;
+    Some(total.saturating_sub(JOURNAL_KEEP_MB * 1024 * 1024))
 }
 
-fn journal_reclaimable() -> u64 {
-    parse_journal_reclaimable(&run("journalctl", &["--disk-usage"]).stdout)
+fn journal_reclaimable() -> Option<u64> {
+    let o = run("journalctl", &["--disk-usage"]);
+    if !o.ok {
+        return None;
+    }
+    let bytes = parse_journal_reclaimable(&o.stdout)?;
+    if bytes == 0 && !o.stderr.trim().is_empty() {
+        return None;
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -371,9 +504,10 @@ mod tests {
     #[test]
     fn journal_parsing() {
         let t = "Archived and active journals take up 1.2G in the file system.";
-        assert_eq!(parse_journal_reclaimable(t), (1.2 * 1024.0 * 1024.0 * 1024.0) as u64 - 200 * 1024 * 1024);
-        assert_eq!(parse_journal_reclaimable("take up 100.0M in the file system."), 0);
-        assert_eq!(parse_journal_reclaimable("garbage"), 0);
+        assert_eq!(parse_journal_reclaimable(t), Some((1.2 * 1024.0 * 1024.0 * 1024.0) as u64 - 200 * 1024 * 1024));
+        assert_eq!(parse_journal_reclaimable("take up 100.0M in the file system."), Some(0));
+        assert_eq!(parse_journal_reclaimable("garbage"), None);
+        assert_eq!(parse_journal_reclaimable("take up 10ГБ in the file system."), None);
     }
 
     #[test]

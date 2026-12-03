@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -14,9 +14,9 @@ use super::{PROGRESS_EVERY, margins, spawn_rx};
 use crate::i18n::tr;
 use crate::platform::{self, DiskEntry};
 use crate::scan::{self, NO_PARENT, Progress, Tree};
-use crate::tr_f;
 use crate::treemap::{self, Rect, TmItem, TmKind};
 use crate::util::{human, spaced};
+use crate::{tr_f, tr_n};
 
 const MAX_CHILDREN: usize = 1500;
 const TOP_FILES: usize = 500;
@@ -134,7 +134,7 @@ fn child_rows(tree: &Tree, node: u32) -> Vec<Row> {
     }));
     if d.small_n > 0 {
         rows.push(Row {
-            name: tr_f!("<{} files < 1 MiB>", d.small_n),
+            name: tr_n!(d.small_n, "<{} file < 1 MiB>|<{} files < 1 MiB>", d.small_n),
             size: d.small_size,
             files: d.small_n,
             is_dir: false,
@@ -149,7 +149,7 @@ fn child_rows(tree: &Tree, node: u32) -> Vec<Row> {
         let rest = rows.split_off(MAX_CHILDREN);
         let rs: u64 = rest.iter().map(|r| r.size).sum();
         rows.push(Row {
-            name: tr_f!("… {} more items", rest.len()),
+            name: tr_n!(rest.len() as u64, "… {} more item|… {} more items", rest.len()),
             size: rs,
             files: rest.iter().map(|r| r.files).sum(),
             is_dir: false,
@@ -237,11 +237,11 @@ pub fn build(window: &adw::ApplicationWindow) -> gtk::Box {
     page.append(&switcher);
     page.append(&stack);
 
-    // ---- state
+    // State
     let tm = Rc::new(RefCell::new(TmState { tree: None, cur: 0, rects: vec![], hover: None, laid: (0, 0, 0, 0), generation: 0 }));
     let tree_cell: Rc<RefCell<Option<Rc<Tree>>>> = Rc::new(RefCell::new(None));
 
-    // ---- tree
+    // Tree view
     let root_store = gio::ListStore::new::<glib::BoxedAnyObject>();
     let tc = tree_cell.clone();
     let tree_model = gtk::TreeListModel::new(root_store.clone(), false, false, move |obj| {
@@ -316,7 +316,7 @@ pub fn build(window: &adw::ApplicationWindow) -> gtk::Box {
     }));
     let tree_scroll = gtk::ScrolledWindow::builder().vexpand(true).child(&view).build();
 
-    // ---- treemap
+    // Treemap
     let area = gtk::DrawingArea::builder().hexpand(true).vexpand(true).content_height(260).build();
     let up_btn = gtk::Button::builder().icon_name("go-up-symbolic").tooltip_text(tr("Up one level")).sensitive(false).build();
     let path_lbl = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Start).build();
@@ -434,12 +434,36 @@ pub fn build(window: &adw::ApplicationWindow) -> gtk::Box {
         .build();
     stack.add_titled(&paned, Some("tree"), tr("Tree and map"));
 
-    // selection in the tree -> treemap
+    // Biggest files view
+    let top_store = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let top_sel = gtk::SingleSelection::new(Some(top_store.clone()));
+    let top_view = gtk::ColumnView::new(Some(top_sel.clone()));
+    top_view.set_show_row_separators(true);
+    top_view.append_column(&simple_col(tr("Size"), false, 100, true, |r| human(r.size)));
+    top_view.append_column(&simple_col(tr("File"), true, 0, false, |r| r.path.clone()));
+    let top_scroll = gtk::ScrolledWindow::builder().vexpand(true).child(&top_view).build();
+    stack.add_titled(&top_scroll, Some("top"), tr("Biggest files"));
+
+    let scanning = Rc::new(RefCell::new(false));
+    let update_open_btn: Rc<dyn Fn()> = {
+        let (stack, sel, top_sel, open_btn, tree_cell, scanning) =
+            (stack.clone(), sel.clone(), top_sel.clone(), open_btn.clone(), tree_cell.clone(), scanning.clone());
+        Rc::new(move || {
+            let has_tree = tree_cell.borrow().is_some();
+            let has_sel = match stack.visible_child_name().as_deref() {
+                Some("top") => top_sel.selected_item().is_some(),
+                _ => sel.selected_item().is_some(),
+            };
+            open_btn.set_sensitive(!*scanning.borrow() && has_tree && has_sel);
+        })
+    };
+
+    // selection in the tree -> treemap & open button
     {
-        let (go, tm, open_btn) = (go.clone(), tm.clone(), open_btn.clone());
+        let (go, tm, update_open_btn) = (go.clone(), tm.clone(), update_open_btn.clone());
         sel.connect_selected_notify(move |s| {
+            update_open_btn();
             let Some(row) = s.selected_item().and_downcast::<gtk::TreeListRow>() else { return };
-            open_btn.set_sensitive(true);
             let Some(bo) = row.item().and_downcast::<glib::BoxedAnyObject>() else { return };
             let node = {
                 let r = bo.borrow::<Row>();
@@ -455,31 +479,35 @@ pub fn build(window: &adw::ApplicationWindow) -> gtk::Box {
         });
     }
     {
-        let (sel, tree_cell) = (sel.clone(), tree_cell.clone());
+        let u = update_open_btn.clone();
+        top_sel.connect_selected_notify(move |_| u());
+    }
+    {
+        let u = update_open_btn.clone();
+        stack.connect_visible_child_name_notify(move |_| u());
+    }
+    {
+        let (stack, sel, top_sel, tree_cell) = (stack.clone(), sel.clone(), top_sel.clone(), tree_cell.clone());
         open_btn.connect_clicked(move |_| {
-            let Some(row) = sel.selected_item().and_downcast::<gtk::TreeListRow>() else { return };
-            let Some(bo) = row.item().and_downcast::<glib::BoxedAnyObject>() else { return };
-            let node = {
-                let r = bo.borrow::<Row>();
-                r.node.unwrap_or(r.parent)
+            let Some(t) = tree_cell.borrow().clone() else { return };
+            let node = match stack.visible_child_name().as_deref() {
+                Some("top") => {
+                    let Some(bo) = top_sel.selected_item().and_downcast::<glib::BoxedAnyObject>() else { return };
+                    let r = bo.borrow::<Row>();
+                    r.parent
+                }
+                _ => {
+                    let Some(row) = sel.selected_item().and_downcast::<gtk::TreeListRow>() else { return };
+                    let Some(bo) = row.item().and_downcast::<glib::BoxedAnyObject>() else { return };
+                    let r = bo.borrow::<Row>();
+                    r.node.unwrap_or(r.parent)
+                }
             };
-            if let Some(t) = tree_cell.borrow().as_ref() {
-                platform::open_path(Path::new(&t.path(node)));
-            }
+            platform::open_path(Path::new(&t.path(node)));
         });
     }
 
-    // ---- biggest files
-    let top_store = gio::ListStore::new::<glib::BoxedAnyObject>();
-    let top_sel = gtk::SingleSelection::new(Some(top_store.clone()));
-    let top_view = gtk::ColumnView::new(Some(top_sel));
-    top_view.set_show_row_separators(true);
-    top_view.append_column(&simple_col(tr("Size"), false, 100, true, |r| human(r.size)));
-    top_view.append_column(&simple_col(tr("File"), true, 0, false, |r| r.path.clone()));
-    let top_scroll = gtk::ScrolledWindow::builder().vexpand(true).child(&top_view).build();
-    stack.add_titled(&top_scroll, Some("top"), tr("Biggest files"));
-
-    // ---- disks
+    // Disk selector
     let reload = Rc::new({
         let (entries, model) = (entries.clone(), model.clone());
         move || {
@@ -497,15 +525,50 @@ pub fn build(window: &adw::ApplicationWindow) -> gtk::Box {
         reload_btn.connect_clicked(move |_| reload());
     }
 
-    // ---- scanning
-    let scanning = Rc::new(RefCell::new(false));
+    // Scanning
+    let scan_gen = Rc::new(RefCell::new(0u64));
     let cancel = Rc::new(RefCell::new(Arc::new(AtomicBool::new(false))));
+    let scan_thread: Rc<RefCell<Option<std::thread::JoinHandle<()>>>> = Rc::new(RefCell::new(None));
+    let mounted_dev: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    // Ensure any active scan is cancelled and a temporarily mounted partition is unmounted on exit.
+    {
+        let (cancel, scan_thread, mounted_dev) = (cancel.clone(), scan_thread.clone(), mounted_dev.clone());
+        window.connect_close_request(move |_| {
+            cancel.borrow().store(true, Ordering::Relaxed);
+            let has_mount = mounted_dev.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if has_mount && let Some(h) = scan_thread.borrow_mut().take() {
+                let _ = h.join();
+            }
+            if let Some(dev) = mounted_dev.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                platform::unmount(&dev);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
     let start_scan: Rc<dyn Fn(DiskEntry)> = {
-        let (scanning, cancel, scan_btn, spin, status) = (scanning.clone(), cancel.clone(), scan_btn.clone(), spin.clone(), status.clone());
+        let (scanning, scan_gen, cancel, scan_btn, spin, status) =
+            (scanning.clone(), scan_gen.clone(), cancel.clone(), scan_btn.clone(), spin.clone(), status.clone());
+        let (drop_w, reload_btn, folder_btn, open_btn, update_open_btn) =
+            (drop.clone(), reload_btn.clone(), folder_btn.clone(), open_btn.clone(), update_open_btn.clone());
         let (tm, tree_cell, root_store, tree_model, top_store, go) =
             (tm.clone(), tree_cell.clone(), root_store.clone(), tree_model.clone(), top_store.clone(), go.clone());
+        let (scan_thread, mounted_dev) = (scan_thread.clone(), mounted_dev.clone());
         Rc::new(move |entry: DiskEntry| {
+            if *scanning.borrow() {
+                return;
+            }
             *scanning.borrow_mut() = true;
+            let my_gen = {
+                let mut g = scan_gen.borrow_mut();
+                *g = g.wrapping_add(1);
+                *g
+            };
+            drop_w.set_sensitive(false);
+            reload_btn.set_sensitive(false);
+            folder_btn.set_sensitive(false);
+            open_btn.set_sensitive(false);
             scan_btn.set_label(tr("Cancel"));
             spin.start();
             status.set_label(tr("Preparing…"));
@@ -514,16 +577,15 @@ pub fn build(window: &adw::ApplicationWindow) -> gtk::Box {
             let prog = Arc::new(Progress::default());
             let (tx, rx) = async_channel::unbounded::<Msg>();
             {
-                let (flag, prog) = (flag.clone(), prog.clone());
-                std::thread::spawn(move || {
-                    let mut mounted_here: Option<String> = None;
+                let (flag, prog, mounted_dev) = (flag.clone(), prog.clone(), mounted_dev.clone());
+                let handle = std::thread::spawn(move || {
                     let path = match &entry.mount {
                         Some(p) => p.clone(),
                         None => {
                             let _ = tx.send_blocking(Msg::Status(tr("Mounting the disk read-only (a password may be required)…").into()));
                             match platform::mount_ro(entry.dev.as_deref().unwrap_or("")) {
                                 Ok(p) => {
-                                    mounted_here = entry.dev.clone();
+                                    *mounted_dev.lock().unwrap_or_else(|e| e.into_inner()) = entry.dev.clone();
                                     p
                                 }
                                 Err(e) => {
@@ -536,9 +598,11 @@ pub fn build(window: &adw::ApplicationWindow) -> gtk::Box {
                     let result = std::thread::scope(|s| {
                         let h = s.spawn(|| scan::scan_tree(&path, flag.clone(), prog.clone()));
                         while !h.is_finished() {
-                            let _ = tx.send_blocking(Msg::Status(tr_f!(
-                                "Scanning… {} files · {}",
-                                spaced(prog.files.load(Ordering::Relaxed)),
+                            let n = prog.files.load(Ordering::Relaxed);
+                            let _ = tx.send_blocking(Msg::Status(tr_n!(
+                                n,
+                                "Scanning… {} file · {}|Scanning… {} files · {}",
+                                spaced(n),
                                 human(prog.bytes.load(Ordering::Relaxed))
                             )));
                             std::thread::sleep(PROGRESS_EVERY);
@@ -555,75 +619,95 @@ pub fn build(window: &adw::ApplicationWindow) -> gtk::Box {
                             let _ = tx.send_blocking(Msg::Failed(tr("the scanner crashed").into()));
                         }
                     }
-                    if let Some(dev) = mounted_here {
+                    if let Some(dev) = mounted_dev.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         platform::unmount(&dev);
                     }
                 });
+                *scan_thread.borrow_mut() = Some(handle);
             }
-            let (scanning, scan_btn, spin, status) = (scanning.clone(), scan_btn.clone(), spin.clone(), status.clone());
+            let (scanning, scan_gen, scan_btn, spin, status) =
+                (scanning.clone(), scan_gen.clone(), scan_btn.clone(), spin.clone(), status.clone());
+            let (drop_w, reload_btn, folder_btn, update_open_btn, scan_thread) =
+                (drop_w.clone(), reload_btn.clone(), folder_btn.clone(), update_open_btn.clone(), scan_thread.clone());
             let (tm, tree_cell, root_store, tree_model, top_store, go) =
                 (tm.clone(), tree_cell.clone(), root_store.clone(), tree_model.clone(), top_store.clone(), go.clone());
-            spawn_rx(rx, move |m| match m {
-                Msg::Status(s) => status.set_label(&s),
-                Msg::Failed(e) => {
-                    *scanning.borrow_mut() = false;
-                    scan_btn.set_label(tr("Scan"));
-                    spin.stop();
-                    status.set_label(&tr_f!("Error: {}", e));
+            spawn_rx(rx, move |m| {
+                if *scan_gen.borrow() != my_gen {
+                    return;
                 }
-                Msg::Done(tree, top, denied, cancelled) => {
-                    *scanning.borrow_mut() = false;
-                    scan_btn.set_label(tr("Scan"));
-                    spin.stop();
-                    let tree = Rc::new(tree);
-                    let root = &tree.nodes[0];
-                    let mut line = tr_f!("{}: {} files, {}", tree.root_path, spaced(root.nfiles), human(root.size));
-                    if denied > 0 {
-                        line.push_str(" · ");
-                        line.push_str(&tr_f!("no access to {} items", denied));
+                match m {
+                    Msg::Status(s) => status.set_label(&s),
+                    Msg::Failed(e) => {
+                        *scanning.borrow_mut() = false;
+                        *scan_thread.borrow_mut() = None;
+                        drop_w.set_sensitive(true);
+                        reload_btn.set_sensitive(true);
+                        folder_btn.set_sensitive(true);
+                        scan_btn.set_label(tr("Scan"));
+                        spin.stop();
+                        status.set_label(&tr_f!("Error: {}", e));
+                        update_open_btn();
                     }
-                    if cancelled {
-                        line.push(' ');
-                        line.push_str(tr("(cancelled)"));
-                    }
-                    status.set_label(&line);
-                    *tree_cell.borrow_mut() = Some(tree.clone());
-                    {
-                        let mut st = tm.borrow_mut();
-                        st.tree = Some(tree.clone());
-                        st.cur = 0;
-                        st.generation = st.generation.wrapping_add(1);
-                        st.rects.clear();
-                    }
-                    root_store.remove_all();
-                    root_store.append(&glib::BoxedAnyObject::new(Row {
-                        name: tree.root_path.clone(),
-                        size: root.size,
-                        files: root.nfiles,
-                        is_dir: true,
-                        node: Some(0),
-                        parent: 0,
-                        frac: 1.0,
-                        path: String::new(),
-                    }));
-                    if let Some(r) = tree_model.row(0) {
-                        r.set_expanded(true);
-                    }
-                    top_store.remove_all();
-                    for (size, node, name) in top {
-                        let p = Path::new(&tree.path(node)).join(&name).to_string_lossy().into_owned();
-                        top_store.append(&glib::BoxedAnyObject::new(Row {
-                            name,
-                            size,
-                            files: 1,
-                            is_dir: false,
-                            node: None,
-                            parent: node,
-                            frac: 0.0,
-                            path: p,
+                    Msg::Done(tree, top, denied, cancelled) => {
+                        *scanning.borrow_mut() = false;
+                        *scan_thread.borrow_mut() = None;
+                        drop_w.set_sensitive(true);
+                        reload_btn.set_sensitive(true);
+                        folder_btn.set_sensitive(true);
+                        scan_btn.set_label(tr("Scan"));
+                        spin.stop();
+                        let tree = Rc::new(tree);
+                        let root = &tree.nodes[0];
+                        let mut line =
+                            tr_n!(root.nfiles, "{}: {} file, {}|{}: {} files, {}", tree.root_path, spaced(root.nfiles), human(root.size));
+                        if denied > 0 {
+                            line.push_str(" · ");
+                            line.push_str(&tr_n!(denied, "no access to {} item|no access to {} items", denied));
+                        }
+                        if cancelled {
+                            line.push(' ');
+                            line.push_str(tr("(cancelled)"));
+                        }
+                        status.set_label(&line);
+                        *tree_cell.borrow_mut() = Some(tree.clone());
+                        {
+                            let mut st = tm.borrow_mut();
+                            st.tree = Some(tree.clone());
+                            st.cur = 0;
+                            st.generation = st.generation.wrapping_add(1);
+                            st.rects.clear();
+                        }
+                        root_store.remove_all();
+                        root_store.append(&glib::BoxedAnyObject::new(Row {
+                            name: tree.root_path.clone(),
+                            size: root.size,
+                            files: root.nfiles,
+                            is_dir: true,
+                            node: Some(0),
+                            parent: 0,
+                            frac: 1.0,
+                            path: String::new(),
                         }));
+                        if let Some(r) = tree_model.row(0) {
+                            r.set_expanded(true);
+                        }
+                        top_store.remove_all();
+                        for (size, node, name) in top {
+                            let p = Path::new(&tree.path(node)).join(&name).to_string_lossy().into_owned();
+                            top_store.append(&glib::BoxedAnyObject::new(Row {
+                                name,
+                                size,
+                                files: 1,
+                                is_dir: false,
+                                node: None,
+                                parent: node,
+                                frac: 0.0,
+                                path: p,
+                            }));
+                        }
+                        go(0);
+                        update_open_btn();
                     }
-                    go(0);
                 }
             });
         })

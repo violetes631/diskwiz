@@ -1,5 +1,4 @@
-//! diskwiz entry point: GUI by default, a small CLI for headless use, and the hidden
-//! `--root` helper that is started through polkit / UAC for administrator-level items.
+//! Entry point: GUI by default, CLI subcommands, and the `--root` helper for elevated cleanup.
 
 // Release GUI builds on Windows must not open a console window; the CLI modes re-attach to the
 // parent console in `platform::cli_init`.
@@ -13,12 +12,11 @@ use std::time::Instant;
 use diskwiz::cleaners::{self, RootOutcome};
 use diskwiz::i18n::{self, Lang, tr};
 use diskwiz::scan::{self, Progress};
-use diskwiz::tr_f;
 use diskwiz::util::{human, spaced};
-use diskwiz::{VERSION, platform};
+use diskwiz::{VERSION, platform, tr_f, tr_n};
 
 const HELP: &str = "\
-diskwiz — disk cleaner and disk usage analyzer
+diskwiz - disk cleaner and disk usage analyzer
 
 USAGE:
     diskwiz                          start the GUI
@@ -85,10 +83,12 @@ fn start_gui() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// `diskwiz --root [--lang xx] [--out FILE] ID...` — executes only known administrator items.
+/// `diskwiz --root [--lang xx] [--out FILE] ID...`: runs only known administrator items.
+/// `--out FILE` is Windows-only (elevated UAC processes cannot share stdout pipes).
 fn root_helper(args: &[String]) -> ExitCode {
     let mut ids = Vec::new();
-    let mut out_file = None;
+    #[cfg(windows)]
+    let mut out_file: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -98,6 +98,7 @@ fn root_helper(args: &[String]) -> ExitCode {
                     i18n::set(l);
                 }
             }
+            #[cfg(windows)]
             "--out" => out_file = it.next().cloned(),
             id => ids.push(id.to_string()),
         }
@@ -108,20 +109,20 @@ fn root_helper(args: &[String]) -> ExitCode {
             report.push_str(&format!("{id}: {}\n", (item.run)()));
         }
     }
-    match out_file {
-        Some(f) => {
-            let _ = std::fs::write(f, report);
+    #[cfg(windows)]
+    if let Some(f) = out_file {
+        let p = std::path::Path::new(&f);
+        if !std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = std::fs::write(p, report);
         }
-        None => print!("{report}"),
+        return ExitCode::SUCCESS;
     }
+    print!("{report}");
     ExitCode::SUCCESS
 }
 
 fn cli_scan(args: &[String]) -> ExitCode {
-    let (mut path, mut top, mut threads) = ("/".to_string(), 10usize, scan::default_threads());
-    if cfg!(windows) {
-        path = "C:\\".into();
-    }
+    let (mut path, mut top, mut threads) = (platform::system_root(), 10usize, scan::default_threads());
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -146,7 +147,7 @@ fn cli_scan(args: &[String]) -> ExitCode {
     println!("{path}: {} files, {} in {:.1} s", spaced(root.nfiles), human(root.size), t0.elapsed().as_secs_f64());
     let denied = prog.denied.load(std::sync::atomic::Ordering::Relaxed);
     if denied > 0 {
-        println!("{}", tr_f!("no access to {} items", denied));
+        println!("{}", tr_n!(denied, "no access to {} item|no access to {} items", denied));
     }
     println!("\n{}", tr("Biggest folders"));
     for &c in root.dirs.iter().take(top) {
@@ -182,7 +183,7 @@ fn cli_clean(args: &[String]) -> ExitCode {
         eprintln!("diskwiz clean: unknown item '{bad}' (see `diskwiz list`)");
         return ExitCode::from(2);
     }
-    let before = platform::disk_usage(&home_root()).2;
+    let before = cleaners::available_space();
     let (root_ids, user_ids): (Vec<&str>, Vec<&str>) = wanted.iter().partition(|id| cleaners::find(id).is_some_and(|i| i.root));
     for id in user_ids {
         let item = cleaners::find(id).expect("checked above");
@@ -198,11 +199,7 @@ fn cli_clean(args: &[String]) -> ExitCode {
             }
         }
     }
-    let after = platform::disk_usage(&home_root()).2;
+    let after = cleaners::available_space();
     println!("{}", tr_f!("Done · freed {}", human(after.saturating_sub(before))));
     ExitCode::SUCCESS
-}
-
-fn home_root() -> String {
-    if cfg!(windows) { "C:\\".into() } else { "/".into() }
 }

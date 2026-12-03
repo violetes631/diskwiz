@@ -1,10 +1,10 @@
-//! Treemap layout (squarified) and colouring — pure maths, no GUI types.
+//! Squarified treemap layout and color mapping (GUI-independent).
 
 use std::cmp::Reverse;
 use std::hash::{Hash, Hasher};
 
 use crate::scan::Tree;
-use crate::tr_f;
+use crate::tr_n;
 
 /// Maximum number of rectangles drawn for one directory.
 pub const MAX_ITEMS: usize = 400;
@@ -41,8 +41,8 @@ pub fn squarify(areas: &[f64], mut x: f64, mut y: f64, mut w: f64, mut h: f64) -
             break;
         }
         let side = w.min(h);
-        // Grow the row while the worst aspect ratio does not get worse. Areas are descending,
-        // so the first is the max and the last added is the min — no re-scan needed.
+        // Grow the row while worst aspect ratio improves. Areas are descending,
+        // so the first is max and the last added is min.
         let (mut sum, max) = (areas[i], areas[i]);
         let mut j = i + 1;
         while j < n {
@@ -91,7 +91,7 @@ pub fn tm_items(tree: &Tree, cur: u32) -> Vec<TmItem> {
         .collect();
     items.extend(d.fl.iter().map(|(n, s)| TmItem { kind: TmKind::File, name: n.clone(), size: *s }));
     if d.small_n > 0 {
-        items.push(TmItem { kind: TmKind::Small, name: tr_f!("{} small files", d.small_n), size: d.small_size });
+        items.push(TmItem { kind: TmKind::Small, name: tr_n!(d.small_n, "{} small file|{} small files", d.small_n), size: d.small_size });
     }
     items.retain(|i| i.size > 0);
     items.sort_by_key(|i| Reverse(i.size));
@@ -99,7 +99,7 @@ pub fn tm_items(tree: &Tree, cur: u32) -> Vec<TmItem> {
     items
 }
 
-/// Lay out `items` (sorted by size) inside a `w × h` box.
+/// Lay out `items` (sorted by size) inside a `w x h` box.
 pub fn layout(items: Vec<TmItem>, w: f64, h: f64) -> Vec<(Rect, TmItem)> {
     let total: f64 = items.iter().map(|i| i.size as f64).sum();
     if total <= 0.0 {
@@ -123,7 +123,7 @@ pub fn hsv(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
     }
 }
 
-/// Hue per file type, like WizTree: video red, audio magenta, images green, archives orange…
+/// Hue by file extension (video red, audio magenta, images green, archives orange, etc.).
 fn hue_for_ext(ext: &str) -> Option<f64> {
     Some(match ext {
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" => 0.00,

@@ -1,7 +1,6 @@
-//! Every user-visible string must have a translation in every language.
+//! Check that every user-visible string has a translation in every language.
 //!
-//! The test scans the sources for `tr("…")`, `tr_f!("…")` and the `title:` / `hint:` fields of
-//! cleanup items, so forgetting a translation fails `cargo test`.
+//! Scans sources for `tr(...)`, `tr_f!(...)`, `tr_n!(...)`, and cleaner `title:` / `hint:` fields.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -44,23 +43,34 @@ fn literal(s: &str) -> Option<String> {
     None
 }
 
+fn strip_line_comments(src: &str) -> String {
+    src.lines().map(|l| if l.trim_start().starts_with("//") { "" } else { l }).collect::<Vec<_>>().join("\n")
+}
+
 fn used_keys() -> BTreeSet<String> {
     let mut files = Vec::new();
     rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
     let mut keys: BTreeSet<String> = BTreeSet::new();
-    for (path, src) in &files {
-        for pat in ["tr(", "tr_f!(", "title: ", "hint: "] {
+    for (path, raw_src) in &files {
+        let src = strip_line_comments(raw_src);
+        for pat in ["tr(", "tr_f!(", "tr_n!(", "title: ", "hint: "] {
             // `title:` / `hint:` are only translatable inside cleanup item definitions
             if pat.ends_with(": ") && !path.contains("/cleaners/") {
                 continue;
             }
             for (pos, _) in src.match_indices(pat) {
-                // `pat` must start a token: not the tail of `str(`, `fn tr(`, `lookup(` …
+                // `pat` must start a token (not e.g. `str(`, `fn tr(`, `lookup(`).
                 let prev = src[..pos].chars().next_back();
                 if pat.starts_with("tr") && prev.is_some_and(|c| c.is_alphanumeric() || c == '_') {
                     continue;
                 }
-                if let Some(l) = literal(&src[pos + pat.len()..]) {
+                let mut rest = &src[pos + pat.len()..];
+                if pat == "tr_n!(" {
+                    // Skip the count expression before the first comma.
+                    let Some(comma) = rest.find(',') else { continue };
+                    rest = &rest[comma + 1..];
+                }
+                if let Some(l) = literal(rest) {
                     keys.insert(l);
                 }
             }
@@ -77,7 +87,7 @@ const TRANSLATED: [Lang; 1] = [Lang::Ru];
 #[test]
 fn every_used_string_is_translated() {
     let keys = used_keys();
-    assert!(keys.len() > 50, "scanner found only {} keys — is it broken?", keys.len());
+    assert!(keys.len() > 50, "scanner found only {} keys, check key extraction", keys.len());
     for lang in TRANSLATED {
         let table = table_for(lang).unwrap();
         let missing: Vec<_> = keys.iter().filter(|k| !table.iter().any(|(t, _)| t == k)).collect();
@@ -94,7 +104,22 @@ fn no_stale_or_duplicate_translations() {
         for (k, v) in table {
             assert!(seen.insert(*k), "duplicate key in {}: {k:?}", lang.code());
             assert!(!v.is_empty(), "empty translation for {k:?}");
-            assert_eq!(k.matches("{}").count(), v.matches("{}").count(), "placeholder mismatch: {k:?}");
+            if k.contains('|') {
+                let en_forms: Vec<&str> = k.split('|').collect();
+                let tr_forms: Vec<&str> = v.split('|').collect();
+                assert_eq!(en_forms.len(), 2, "English plural key must have 2 forms: {k:?}");
+                let expected = match lang {
+                    Lang::Ru => 3,
+                    Lang::En => 2,
+                };
+                assert_eq!(tr_forms.len(), expected, "expected {expected} plural forms in {} for {k:?}", lang.code());
+                let ph = en_forms[0].matches("{}").count();
+                for f in en_forms.iter().chain(&tr_forms) {
+                    assert_eq!(f.matches("{}").count(), ph, "placeholder mismatch in plural form {f:?} of {k:?}");
+                }
+            } else {
+                assert_eq!(k.matches("{}").count(), v.matches("{}").count(), "placeholder mismatch: {k:?}");
+            }
         }
         let stale: Vec<_> = table.iter().map(|(k, _)| *k).filter(|k| !keys.contains(*k)).collect();
         assert!(stale.is_empty(), "unused {} translations: {stale:#?}", lang.code());

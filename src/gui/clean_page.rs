@@ -9,11 +9,11 @@ use super::{margins, spawn_rx};
 use crate::cleaners::{self, RootOutcome};
 use crate::i18n::tr;
 use crate::platform;
-use crate::tr_f;
+use crate::util::human;
+use crate::{tr_f, tr_n};
 
 /// A closure that can be replaced after creation (the scan button re-runs itself).
 type SharedFn = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-use crate::util::human;
 
 struct CleanRow {
     sw: gtk::Switch,
@@ -33,11 +33,11 @@ enum Msg {
     Done(u64),
 }
 
-fn root_disk() -> &'static str {
-    if cfg!(windows) { "C:\\" } else { "/" }
+fn root_disk() -> String {
+    platform::system_root()
 }
 
-pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
+pub fn build(window: &adw::ApplicationWindow, toasts: &adw::ToastOverlay) -> CleanPage {
     let items = cleaners::items();
 
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).build();
@@ -47,7 +47,7 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
     margins(&page, 18);
     clamp.set_child(Some(&page));
 
-    // --- disk card
+    // Disk usage card
     let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
     card.add_css_class("card");
     card.add_css_class("disk-card");
@@ -68,7 +68,7 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
     let refresh_free = Rc::new({
         let (free_lbl, bar, used_lbl) = (free_lbl.clone(), bar.clone(), used_lbl.clone());
         move || {
-            let (total, used, avail) = platform::disk_usage(root_disk());
+            let (total, used, avail) = platform::disk_usage(&root_disk());
             free_lbl.set_label(&human(avail));
             let frac = if total > 0 { used as f64 / total as f64 } else { 0.0 };
             bar.set_fraction(frac);
@@ -82,8 +82,10 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
     });
     refresh_free();
 
-    // --- rows. Row order = `items` order (user items first, then administrator items).
+    // Cleanup rows (same order as `items`: user items first, then administrator items).
     let sizes: Rc<RefCell<Vec<Option<u64>>>> = Rc::new(RefCell::new(vec![None; items.len()]));
+    let user_disabled: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(vec![false; items.len()]));
+    let programmatic = Rc::new(RefCell::new(false));
     let working = Rc::new(RefCell::new(false));
     let clean_btn = gtk::Button::builder().label(tr("Clean")).halign(gtk::Align::Center).build();
     clean_btn.add_css_class("suggested-action");
@@ -114,14 +116,20 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
         }
         let g = adw::PreferencesGroup::builder().title(title).build();
         for it in items.iter().filter(|i| i.root == root) {
-            let row = adw::ActionRow::builder().title(tr(it.title)).subtitle(tr(it.hint)).build();
+            let row = adw::ActionRow::builder().use_markup(false).title(tr(it.title)).subtitle(tr(it.hint)).build();
             row.add_prefix(&gtk::Image::builder().icon_name(it.icon).pixel_size(22).build());
             let spin = gtk::Spinner::builder().spinning(true).valign(gtk::Align::Center).build();
             let pill = gtk::Label::builder().valign(gtk::Align::Center).visible(false).build();
             pill.add_css_class("size-pill");
             let sw = gtk::Switch::builder().active(true).valign(gtk::Align::Center).build();
-            let ub = update_btn.clone();
-            sw.connect_active_notify(move |_| ub());
+            let idx = rows.borrow().len();
+            let (ub, ud, prog) = (update_btn.clone(), user_disabled.clone(), programmatic.clone());
+            sw.connect_active_notify(move |s| {
+                if !*prog.borrow() {
+                    ud.borrow_mut()[idx] = !s.is_active();
+                }
+                ub();
+            });
             row.add_suffix(&spin);
             row.add_suffix(&pill);
             row.add_suffix(&sw);
@@ -164,11 +172,18 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
         })
     };
 
-    // --- size scan
+    // Size scan
     let scan: SharedFn = Rc::new(RefCell::new(None));
     {
-        let (rows, sizes, working, update_btn, refresh_btn2) =
-            (rows.clone(), sizes.clone(), working.clone(), update_btn.clone(), refresh_btn.clone());
+        let (rows, sizes, working, update_btn, refresh_btn2, user_disabled, programmatic) = (
+            rows.clone(),
+            sizes.clone(),
+            working.clone(),
+            update_btn.clone(),
+            refresh_btn.clone(),
+            user_disabled.clone(),
+            programmatic.clone(),
+        );
         let f: Rc<dyn Fn()> = Rc::new(move || {
             *working.borrow_mut() = true;
             refresh_btn2.set_sensitive(false);
@@ -186,8 +201,15 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
                 }
                 let _ = tx.send_blocking(Msg::ScanDone);
             });
-            let (rows, sizes, working, update_btn, refresh_btn2) =
-                (rows.clone(), sizes.clone(), working.clone(), update_btn.clone(), refresh_btn2.clone());
+            let (rows, sizes, working, update_btn, refresh_btn2, user_disabled, programmatic) = (
+                rows.clone(),
+                sizes.clone(),
+                working.clone(),
+                update_btn.clone(),
+                refresh_btn2.clone(),
+                user_disabled.clone(),
+                programmatic.clone(),
+            );
             spawn_rx(rx, move |m| match m {
                 Msg::Size(i, s) => {
                     let rows = rows.borrow();
@@ -196,10 +218,13 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
                     r.spin.set_visible(false);
                     r.pill.set_visible(true);
                     r.pill.remove_css_class("empty");
+                    let disabled_by_user = user_disabled.borrow()[i];
+                    *programmatic.borrow_mut() = true;
                     match s {
                         None => {
                             r.pill.set_label("—");
                             r.pill.add_css_class("empty");
+                            r.sw.set_active(!disabled_by_user);
                         }
                         Some(0) => {
                             r.pill.set_label(tr("clean"));
@@ -208,9 +233,10 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
                         }
                         Some(v) => {
                             r.pill.set_label(&human(v));
-                            r.sw.set_active(true);
+                            r.sw.set_active(!disabled_by_user);
                         }
                     }
+                    *programmatic.borrow_mut() = false;
                     sizes.borrow_mut()[i] = s;
                 }
                 Msg::ScanDone => {
@@ -233,27 +259,18 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
         });
     }
 
-    // --- cleaning
-    {
-        let (rows, working, update_btn, refresh_btn2, scan, say, toasts, refresh_free) = (
-            rows.clone(),
-            working.clone(),
-            update_btn.clone(),
-            refresh_btn.clone(),
-            scan.clone(),
-            say.clone(),
-            toasts.clone(),
-            refresh_free,
-        );
-        clean_btn.connect_clicked(move |_| {
-            let chosen: Vec<usize> = rows.borrow().iter().enumerate().filter(|(_, r)| r.sw.is_active()).map(|(i, _)| i).collect();
-            if chosen.is_empty() {
+    // Cleaning action
+    let run_clean: Rc<dyn Fn(Vec<usize>)> = {
+        let (working, update_btn, refresh_btn2, scan, say, toasts, refresh_free) =
+            (working.clone(), update_btn.clone(), refresh_btn.clone(), scan.clone(), say.clone(), toasts.clone(), refresh_free);
+        Rc::new(move |chosen: Vec<usize>| {
+            if chosen.is_empty() || *working.borrow() {
                 return;
             }
             *working.borrow_mut() = true;
             refresh_btn2.set_sensitive(false);
             update_btn();
-            let before = platform::disk_usage(root_disk()).2;
+            let before = cleaners::available_space();
             let (tx, rx) = async_channel::unbounded::<Msg>();
             std::thread::spawn(move || {
                 let items = cleaners::items();
@@ -274,7 +291,7 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
                         }
                     }
                 }
-                let after = platform::disk_usage(root_disk()).2;
+                let after = cleaners::available_space();
                 let _ = tx.send_blocking(Msg::Done(after.saturating_sub(before)));
             });
             let (say, toasts, working, refresh_btn2, update_btn, scan, refresh_free) = (
@@ -290,7 +307,8 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
                 Msg::Log(l) => say(&l),
                 Msg::Done(freed) => {
                     refresh_free();
-                    toasts.add_toast(adw::Toast::new(&tr_f!("Done · freed {}", human(freed))));
+                    let toast = adw::Toast::builder().title(tr_f!("Done · freed {}", human(freed))).use_markup(false).build();
+                    toasts.add_toast(toast);
                     *working.borrow_mut() = false;
                     refresh_btn2.set_sensitive(true);
                     update_btn();
@@ -301,6 +319,35 @@ pub fn build(toasts: &adw::ToastOverlay) -> CleanPage {
                 }
                 _ => {}
             });
+        })
+    };
+    {
+        let (window, rows, sizes, run_clean) = (window.clone(), rows.clone(), sizes.clone(), run_clean);
+        clean_btn.connect_clicked(move |_| {
+            let chosen: Vec<usize> = rows.borrow().iter().enumerate().filter(|(_, r)| r.sw.is_active()).map(|(i, _)| i).collect();
+            if chosen.is_empty() {
+                return;
+            }
+            let est: u64 = chosen.iter().filter_map(|&i| sizes.borrow()[i]).sum();
+            let heading = tr_n!(chosen.len() as u64, "Clean {} item?|Clean {} items?", chosen.len());
+            let body = if est > 0 {
+                format!("{}\n{}", tr("Selected items will be permanently removed."), tr_f!("Estimated space to free: {}", human(est)))
+            } else {
+                tr("Selected items will be permanently removed.").to_string()
+            };
+            let dlg = adw::AlertDialog::new(Some(&heading), Some(&body));
+            dlg.add_response("cancel", tr("Cancel"));
+            dlg.add_response("clean", tr("Clean"));
+            dlg.set_response_appearance("clean", adw::ResponseAppearance::Destructive);
+            dlg.set_default_response(Some("cancel"));
+            dlg.set_close_response("cancel");
+            let run_clean = run_clean.clone();
+            dlg.connect_response(None, move |_, resp| {
+                if resp == "clean" {
+                    run_clean(chosen.clone());
+                }
+            });
+            dlg.present(Some(&window));
         });
     }
 

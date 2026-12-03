@@ -1,6 +1,6 @@
 [package]
 name = "diskwiz"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Cross-platform disk cleaner and WizTree-style disk usage analyzer (GTK4 / libadwaita)"
@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [features]
 default = ["gui"]
-# Without `gui` only the CLI (scan / list / clean) is built — no GTK needed.
+# Without `gui`, only the CLI (scan / list / clean) is built and GTK is not needed.
 gui = ["dep:adw", "dep:gtk", "dep:async-channel"]
 
 [dependencies]

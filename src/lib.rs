@@ -1,9 +1,4 @@
-//! diskwiz — disk cleaner and WizTree-style disk usage analyzer.
-//!
-//! The crate is split in two layers:
-//!  * the *core* (`util`, `i18n`, `platform`, `scan`, `treemap`, `cleaners`) has no GUI
-//!    dependencies and is usable from the CLI and from tests;
-//!  * the optional `gui` module (feature `gui`, on by default) is GTK4 + libadwaita.
+//! DiskWiz core library and optional GTK4/libadwaita frontend (`gui` feature).
 
 pub mod cleaners;
 pub mod i18n;

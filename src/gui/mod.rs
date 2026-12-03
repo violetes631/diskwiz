@@ -63,7 +63,7 @@ fn build_ui(app: &adw::Application) {
     view.add_top_bar(&header);
     view.set_content(Some(&stack));
 
-    let clean = clean_page::build(&toasts);
+    let clean = clean_page::build(&win, &toasts);
     header.pack_start(&clean.refresh_btn);
     stack.add_titled_with_icon(&clean.root, Some("clean"), tr("Cleanup"), "user-trash-symbolic");
     let disk = disk_page::build(&win);

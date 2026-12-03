@@ -1,6 +1,4 @@
-//! Windows (drive letters, UAC through PowerShell).
-//!
-//! NOTE: this file is compiled only on Windows and is exercised by the Windows CI job.
+//! Windows platform helpers (drive letters, UAC via PowerShell).
 
 use std::collections::HashSet;
 use std::fs::Metadata;
@@ -9,15 +7,22 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
-use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    GetVolumeInformationW, INVALID_FILE_SIZE,
+};
 use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
 use super::{DiskEntry, Elevated};
 use crate::util::human;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
@@ -26,8 +31,46 @@ fn wide(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// std has no stable allocated-size API on Windows; the logical length is a good approximation.
+fn wide_path(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn system_root() -> String {
+    match std::env::var("SystemDrive") {
+        Ok(d) if !d.is_empty() => {
+            if d.ends_with('\\') {
+                d
+            } else {
+                format!("{d}\\")
+            }
+        }
+        _ => "C:\\".to_string(),
+    }
+}
+
+/// Logical file size, treating cloud-only OneDrive placeholders as 0 local bytes.
 pub fn alloc_size(md: &Metadata) -> u64 {
+    if md.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
+        return 0;
+    }
+    md.file_size()
+}
+
+/// On-disk size: uses `GetCompressedFileSizeW` for NTFS-compressed and sparse files.
+pub fn file_alloc_size(path: &Path, md: &Metadata) -> u64 {
+    let attrs = md.file_attributes();
+    if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0 {
+        return 0;
+    }
+    if attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+        let wp = wide_path(path);
+        let mut high = 0u32;
+        // SAFETY: `wp` is NUL-terminated and `high` is a valid out-pointer.
+        let low = unsafe { GetCompressedFileSizeW(wp.as_ptr(), &mut high) };
+        if low != INVALID_FILE_SIZE || unsafe { GetLastError() } == 0 {
+            return ((high as u64) << 32) | (low as u64);
+        }
+    }
     md.file_size()
 }
 
@@ -43,8 +86,48 @@ pub fn disk_usage(path: &str) -> (u64, u64, u64) {
     if ok == 0 { (0, 0, 0) } else { (total, total.saturating_sub(free), avail) }
 }
 
+pub fn total_available(paths: &[&Path]) -> u64 {
+    let mut seen_roots = HashSet::new();
+    let mut total = 0u64;
+    for p in paths {
+        let Some(std::path::Component::Prefix(pref)) = p.components().next() else { continue };
+        let root = format!("{}\\", pref.as_os_str().to_string_lossy().to_ascii_uppercase());
+        if seen_roots.insert(root.clone()) {
+            total += disk_usage(&root).2;
+        }
+    }
+    total
+}
+
 pub fn skip_set(_root: &str) -> HashSet<PathBuf> {
     HashSet::new()
+}
+
+fn volume_info(root: &str) -> (String, String) {
+    let wroot = wide(root);
+    let mut label = [0u16; 261];
+    let mut fs_name = [0u16; 261];
+    // SAFETY: `wroot` is NUL-terminated; output buffers and their lengths match.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wroot.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return (String::new(), String::new());
+    }
+    let to_str = |buf: &[u16]| {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    };
+    (to_str(&label), to_str(&fs_name))
 }
 
 pub fn list_disks() -> Vec<DiskEntry> {
@@ -67,12 +150,12 @@ pub fn list_disks() -> Vec<DiskEntry> {
         if total == 0 {
             continue; // empty card reader, disconnected share
         }
-        v.push(DiskEntry {
-            title: root.clone(),
-            sub: format!("{}, {}", crate::i18n::lookup(crate::i18n::current(), kind_name), human(total)),
-            dev: Some(root.clone()),
-            mount: Some(root),
-        });
+        let (label, fs_name) = volume_info(&root);
+        let title = if label.is_empty() { root.clone() } else { format!("{label} · {root}") };
+        let kind_tr = crate::i18n::lookup(crate::i18n::current(), kind_name);
+        let sub =
+            if fs_name.is_empty() { format!("{kind_tr}, {}", human(total)) } else { format!("{kind_tr}, {fs_name}, {}", human(total)) };
+        v.push(DiskEntry { title, sub, dev: Some(root.clone()), mount: Some(root) });
     }
     v
 }
@@ -110,7 +193,10 @@ fn ps_quote(s: &str) -> String {
 /// Re-launch `exe` through UAC. An elevated process cannot share pipes with us, so the helper is
 /// told (`--out FILE`) to write its report to a temporary file which we read afterwards.
 pub fn run_elevated(exe: &Path, args: &[String]) -> Elevated {
-    let out = std::env::temp_dir().join(format!("diskwiz-{}.out", std::process::id()));
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("diskwiz-{}-{stamp:x}-{seq}.out", std::process::id()));
     let _ = std::fs::remove_file(&out);
     let mut full: Vec<String> = vec!["--out".into(), out.to_string_lossy().into_owned()];
     full.extend(args.iter().cloned());

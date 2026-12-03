@@ -1,4 +1,4 @@
-//! macOS (best effort — not regularly tested).
+//! macOS platform helpers (best-effort).
 
 use std::path::Path;
 use std::process::Command;
@@ -6,7 +6,9 @@ use std::process::Command;
 use super::{DiskEntry, Elevated};
 use crate::util::human;
 
-pub use super::unix::{alloc_size, disk_usage, hardlink_id, mount_ro, open_path, os_locale, skip_set, unmount};
+pub use super::unix::{
+    alloc_size, disk_usage, file_alloc_size, hardlink_id, mount_ro, open_path, os_locale, skip_set, system_root, total_available, unmount,
+};
 
 pub fn list_disks() -> Vec<DiskEntry> {
     let mut v =

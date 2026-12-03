@@ -1,18 +1,16 @@
-//! Multi-threaded directory scanner that builds a size tree (the engine behind the disk analyzer).
+//! Multi-threaded directory scanner building a flat arena tree of directory sizes.
 //!
-//! Design notes:
-//!  * Directories are the nodes of an arena (`Vec<Node>`); a child always has a larger index than
-//!    its parent, so totals are computed with one reverse pass.
-//!  * Files smaller than [`SMALL`] are not stored individually, only counted — this keeps memory
-//!    flat on disks with millions of tiny files.
-//!  * Sizes are *allocated* sizes (like `du`), hard links are counted once, symlinks are ignored.
+//! Directories are stored in `Vec<Node>` with children always allocated after their parent,
+//! so totals can be summed in a single reverse pass. Files smaller than [`SMALL`] are
+//! aggregated into counters instead of stored individually. Sizes are allocated disk blocks
+//! (like `du`), hard links are counted once on Unix, and symlinks are skipped.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::platform;
 
@@ -25,7 +23,7 @@ pub struct Node {
     pub parent: u32,
     /// Sub-directories, largest first (after the scan).
     pub dirs: Vec<u32>,
-    /// Files ≥ [`SMALL`], largest first.
+    /// Files >= [`SMALL`], largest first.
     pub fl: Vec<(String, u64)>,
     pub small_n: u64,
     pub small_size: u64,
@@ -78,6 +76,10 @@ struct Shared {
     prog: Arc<Progress>,
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn new_node(name: String, parent: u32) -> Node {
     Node { name, parent, dirs: vec![], fl: vec![], small_n: 0, small_size: 0, size: 0, nfiles: 0 }
 }
@@ -91,10 +93,14 @@ fn scan_dir(sh: &Shared, idx: u32, path: &Path) {
             sh.prog.denied.fetch_add(1, Ordering::Relaxed);
         }
         Ok(rd) => {
-            for e in rd.flatten() {
+            for e in rd {
                 if sh.cancel.load(Ordering::Relaxed) {
                     break;
                 }
+                let Ok(e) = e else {
+                    sh.prog.denied.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
                 let Ok(ft) = e.file_type() else {
                     sh.prog.denied.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -115,11 +121,11 @@ fn scan_dir(sh: &Shared, idx: u32, path: &Path) {
                     continue;
                 };
                 if let Some(id) = platform::hardlink_id(&md)
-                    && !sh.seen.lock().unwrap().insert(id)
+                    && !lock(&sh.seen).insert(id)
                 {
                     continue;
                 }
-                let size = platform::alloc_size(&md);
+                let size = platform::file_alloc_size(&e.path(), &md);
                 files += 1;
                 bytes += size;
                 if size >= SMALL {
@@ -136,7 +142,7 @@ fn scan_dir(sh: &Shared, idx: u32, path: &Path) {
 
     let mut ids = Vec::with_capacity(subdirs.len());
     {
-        let mut nodes = sh.nodes.lock().unwrap();
+        let mut nodes = lock(&sh.nodes);
         for name in &subdirs {
             nodes.push(new_node(name.clone(), idx));
             ids.push((nodes.len() - 1) as u32);
@@ -148,19 +154,23 @@ fn scan_dir(sh: &Shared, idx: u32, path: &Path) {
         n.dirs = ids.clone();
     }
     if !ids.is_empty() {
-        let mut q = sh.queue.lock().unwrap();
+        let mut q = lock(&sh.queue);
         for (id, name) in ids.iter().zip(&subdirs) {
             q.0.push_back((*id, path.join(name)));
         }
         q.1 += ids.len();
-        sh.cv.notify_all();
+        if ids.len() == 1 {
+            sh.cv.notify_one();
+        } else {
+            sh.cv.notify_all();
+        }
     }
 }
 
 fn worker(sh: &Shared) {
     loop {
         let job = {
-            let mut q = sh.queue.lock().unwrap();
+            let mut q = lock(&sh.queue);
             loop {
                 if let Some(j) = q.0.pop_front() {
                     break Some(j);
@@ -168,14 +178,14 @@ fn worker(sh: &Shared) {
                 if q.1 == 0 {
                     break None;
                 }
-                q = sh.cv.wait(q).unwrap();
+                q = sh.cv.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
         let Some((idx, path)) = job else { return };
         if !sh.cancel.load(Ordering::Relaxed) {
             scan_dir(sh, idx, &path);
         }
-        let mut q = sh.queue.lock().unwrap();
+        let mut q = lock(&sh.queue);
         q.1 -= 1;
         if q.1 == 0 {
             sh.cv.notify_all();
@@ -208,8 +218,8 @@ pub fn scan_tree_with(root: &str, cancel: Arc<AtomicBool>, prog: Arc<Progress>, 
     for h in handles {
         let _ = h.join();
     }
-    let mut nodes = std::mem::take(&mut *sh.nodes.lock().unwrap());
-    // Children always have a larger index than their parent — walk backwards.
+    let mut nodes = std::mem::take(&mut *lock(&sh.nodes));
+    // Children always have a larger index than their parent, so sum bottom-up.
     for i in (0..nodes.len()).rev() {
         let mut ds = std::mem::take(&mut nodes[i].dirs);
         ds.sort_by_key(|&c| Reverse(nodes[c as usize].size));
@@ -269,7 +279,7 @@ mod tests {
         let root = &t.nodes[0];
         assert_eq!(root.nfiles, 5);
         assert!(root.size >= 5 * 1024 * 1024);
-        // big.bin (≥ SMALL) is listed, tiny files are only counted
+        // big.bin (>= SMALL) is listed; tiny files are only counted
         assert_eq!(root.fl.len(), 1);
         assert_eq!(root.fl[0].0, "big.bin");
         // sub-directories are sorted by size, largest first

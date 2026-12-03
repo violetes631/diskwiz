@@ -1,11 +1,4 @@
-//! Cleanup items ("what can be removed").
-//!
-//! Every item has an id, texts (English source strings, translated by the GUI), a size probe and
-//! an action. Items are built per platform and only the ones that make sense on *this* machine
-//! are returned (no `apt` entry on Fedora, no `snap` entry without snapd, …).
-//!
-//! Adding an item: add a [`CleanItem`] to the platform's `items()` function (and its strings to
-//! `src/i18n/ru.rs`; `cargo test` tells you if you forget).
+//! Per-platform cleanup items. Only items relevant to the current machine are returned.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -88,6 +81,16 @@ pub fn run_root_items(ids: &[&str]) -> RootOutcome {
             RootOutcome::Lines(lines)
         }
     }
+}
+
+/// Sum of available bytes across the filesystems touched by cleanup (root, home, cache, data).
+pub fn available_space() -> u64 {
+    let root = PathBuf::from(crate::platform::system_root());
+    let home = crate::util::home();
+    let cache = crate::util::cache_dir();
+    let data = crate::util::data_dir();
+    let tmp = std::env::temp_dir();
+    crate::platform::total_available(&[&root, &home, &cache, &data, &tmp])
 }
 
 /// Remove every path in `paths`, refusing anything that looks like a filesystem root or a home dir.
